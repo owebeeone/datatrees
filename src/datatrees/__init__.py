@@ -25,7 +25,13 @@ from .datatrees import (
     _process_datatree,
 )
 
-__version__ = "0.1.0"
+from importlib.metadata import PackageNotFoundError as _PackageNotFoundError, version as _version
+
+try:
+    __version__ = _version("datatrees")
+except _PackageNotFoundError:
+    __version__ = "unknown"
+
 __all__ = [
     "datatree",
     "dtargs", 
