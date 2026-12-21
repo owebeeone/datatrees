@@ -29,11 +29,49 @@ pip install datatrees
 
 Exports:
 
-- **datatree**: The decorator for creating datatrees akin to dataclasses.dataclass(). It accepts all standard `dataclasses.dataclass` arguments (e.g., `init`, `repr`, `eq`, `order`, `frozen`, `unsafe_hash`, `match_args`, `kw_only`, `slots`, `weakref_slot`) in addition to datatrees-specific parameters like `chain_post_init`.
+- **datatree**: The decorator for creating datatrees akin to dataclasses.dataclass(). It accepts the standard decorator options, using `repr_` instead of `repr` to avoid hiding Python's built-in function, plus DataTrees options such as `chain_post_init`.
 - **dtfield**: The decorator for creating fields akin to dataclasses.field()
 - **Node**: The class for creating node factories. **IMPORTANT**: When accessed on an instance, a Node field is itself a callable factory that produces new instances of the target type on each invocation. For example, if `obj.node_field` is a Node[SomeClass], then `obj.node_field()` creates and returns a new `SomeClass` instance each time it's called.
 - **field_docs**: The function for getting the documentation for a datatree field
 - **get_injected_fields**: Produces documentation on how fields are injected and bound
+
+### Python and dataclass compatibility
+
+Python 3.10 or newer is supported. Compatibility checks cover Python 3.10, 3.12,
+and 3.15. The decorator forwards `init`, `repr_` (as `repr`), `eq`, `order`,
+`unsafe_hash`, `frozen`, `match_args`, `kw_only`, `slots`, and `weakref_slot` to
+`dataclasses.dataclass`. Supported options are forwarded even at their defaults.
+An option unavailable on the running Python is omitted only at its default;
+requesting the newer feature raises Python's normal error rather than silently
+ignoring it. For example, `weakref_slot=True` requires Python 3.11+ and `slots=True`.
+
+Slotted DataTrees include a private dataclass field,
+`__initialize_node_instances_done__`, for the existing initialization guard.
+It is excluded from initialization parameters, representations, comparisons,
+and hashing, but is visible to `dataclasses.fields()` and `dataclasses.asdict()`.
+
+`dtfield(doc="...")` retains DataTrees documentation on every supported version.
+On Python 3.14+, it also sets the native `dataclasses.Field.doc` attribute.
+Node injection preserves documentation and adds the node's documentation prefix
+consistently to both representations. Native `dataclasses.field(doc="...")`
+documentation is also recognized. Caller-supplied metadata mappings are copied,
+so immutable mappings and `metadata=None` are accepted without modifying them.
+
+Python 3.14+ also adds `decorator` to the **factory** `dataclasses.make_dataclass`;
+this is separate from the decorator's own options. To use DataTrees there,
+translate the factory's standard `repr` keyword:
+
+```python
+from dataclasses import make_dataclass
+from datatrees import datatree
+
+def decorate(cls, **options):
+    options["repr_"] = options.pop("repr")
+    return datatree(cls, **options)
+
+Model = make_dataclass("Model", [("value", int, 3)], decorator=decorate)
+assert Model(value=5).value == 5
+```
 
 ## Datatrees as a Domain-Specific Composition API
 

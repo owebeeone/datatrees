@@ -319,7 +319,7 @@ class NodeFieldMetadata(FieldMetadataBase):
     """Provides a docstring for a Node field."""
 
     node_doc: str | None
-    field_metadata: FieldMetadata
+    field_metadata: FieldMetadataBase
 
     def get_doc(self) -> str | None:
         if self.node_doc is None:
@@ -350,18 +350,19 @@ class BindingDefault(Generic[_T]):
         return f"{self.__class__.__name__}({_get_abbreviated_source(self.self_default)})"
 
 
+def _field_doc_metadata(field_obj: Field) -> FieldMetadataBase | None:
+    """Read DataTrees docs first, falling back to Python 3.14+ native docs."""
+    doc_metadata = field_obj.metadata.get(METADATA_DOCS_NAME)
+    if doc_metadata is not None and doc_metadata.get_doc() is not None:
+        return doc_metadata
+    native_doc = getattr(field_obj, "doc", None)
+    return FieldMetadata(native_doc) if native_doc is not None else None
+
+
 def field_docs(obj: object, field_name: str) -> str | None:
-    """Return the documentation for a field. Returns None if not provided."""
-    metadata = obj.__dataclass_fields__[field_name].metadata  # type: ignore
-
-    if not metadata:
-        return None
-
-    doc_metadata: FieldMetadata = metadata.get(METADATA_DOCS_NAME, None)  # type: ignore
-    if doc_metadata is None:
-        return None
-
-    return doc_metadata.get_doc()  # type: ignore
+    """Return DataTrees or native dataclass field documentation, if provided."""
+    doc_metadata = _field_doc_metadata(obj.__dataclass_fields__[field_name])  # type: ignore
+    return None if doc_metadata is None else doc_metadata.get_doc()
 
 
 _Node = None  # Forward declaration for Node. This is set later.
@@ -375,15 +376,18 @@ def dtfield(
     default_factory: Callable[[Any], Any] | None = MISSING,  # type: ignore
     **kwargs: Any,
 ) -> Any:
-    """Like dataclasses.field but also supports doc parameter.
+    """Like dataclasses.field, with cross-version docs and self-defaults.
     Args:
       default: The default value for the field.
       doc: A docstring associated with the field.
       self_default: A default factory taking a self parameter.
       Includes all fields allowed by dataclasses.field().
     """
-    metadata = kwargs.pop("metadata", {})
+    # Accept the same metadata mappings as field(), without mutating the caller.
+    metadata = dict(kwargs.pop("metadata", None) or {})
     metadata[METADATA_DOCS_NAME] = FieldMetadata(doc)
+    if "doc" in FIELD_FIELD_NAMES:
+        kwargs["doc"] = doc
     if default_factory is not MISSING:
         kwargs["default_factory"] = default_factory
 
@@ -690,12 +694,14 @@ def _make_dataclass_field(
     value_map = dict((name, getattr(field_obj, name)) for name in FIELD_FIELD_NAMES)
 
     # Fix docs in the metadata.
-    metadata = value_map.get("metadata", None)
-    metadata_docs = None if metadata is None else metadata.get(METADATA_DOCS_NAME, None)
-    if metadata_docs:
-        new_metadata = {METADATA_DOCS_NAME: NodeFieldMetadata(node_doc, metadata_docs)}
-        new_metadata.update((k, v) for k, v in metadata.items() if k != METADATA_DOCS_NAME)
+    metadata_docs = _field_doc_metadata(field_obj)
+    if metadata_docs is not None:
+        docs = NodeFieldMetadata(node_doc, metadata_docs)
+        new_metadata = dict(value_map.get("metadata") or {})
+        new_metadata[METADATA_DOCS_NAME] = docs
         value_map["metadata"] = new_metadata
+        if "doc" in FIELD_FIELD_NAMES:
+            value_map["doc"] = docs.get_doc()
 
     default_val = value_map["default"]
     if isinstance(default_val, Node):
@@ -925,21 +931,16 @@ def _merge_field_metadata(
     """Merges metadata from two fields, preserving existing metadata but adding docs if missing.
     Only merges docs if the annotation types match."""
 
-    # Only merge docs if types match and existing field doesn't have docs
-    if anno_type == new_anno_type:
-        existing_metadata = existing_field.metadata
-        if METADATA_DOCS_NAME not in existing_metadata:
-            new_metadata = new_field.metadata
-            if METADATA_DOCS_NAME in new_metadata:
-                # Only create field_params copy if we actually need to merge
-                field_params = {name: getattr(existing_field, name) for name in FIELD_FIELD_NAMES}
-                if existing_metadata:
-                    existing_metadata = existing_metadata.copy()
-                    existing_metadata[METADATA_DOCS_NAME] = new_metadata[METADATA_DOCS_NAME]
-                else:
-                    existing_metadata = {METADATA_DOCS_NAME: new_metadata[METADATA_DOCS_NAME]}
-                field_params["metadata"] = existing_metadata
-                return field(**field_params)
+    if anno_type == new_anno_type and _field_doc_metadata(existing_field) is None:
+        docs = _field_doc_metadata(new_field)
+        if docs is not None:
+            field_params = {name: getattr(existing_field, name) for name in FIELD_FIELD_NAMES}
+            metadata = dict(existing_field.metadata)
+            metadata[METADATA_DOCS_NAME] = docs
+            field_params["metadata"] = metadata
+            if "doc" in FIELD_FIELD_NAMES:
+                field_params["doc"] = docs.get_doc()
+            return field(**field_params)
 
     return existing_field
 
@@ -1216,11 +1217,17 @@ class AnnotationsAccessor:
             # so we need to filter out the extra keys.
             result = {k: types[k] for k in clz.__annotations__.keys()}
         except Exception:
-            # If we can't get the type hints, just use the original __annotations__.
-            # This is a fallback for when a forward reference is used in 
-            # __annotations__ but not in scope. If all the type hints can't be resolved,
-            # then there may be an error later.
-            result = clz.__annotations__
+            # Python 3.10 get_type_hints rejects string InitVar annotations as
+            # non-types. inspect resolves them without that type validation.
+            try:
+                result = inspect.get_annotations(
+                    clz, globals=scope.globalns,
+                    locals=None if scope.localns is scope.globalns else scope.localns,
+                    eval_str=True,
+                )
+            except Exception:
+                # Leave unresolved forward references for the existing fallback.
+                result = clz.__annotations__
 
         self.cache[clz] = result
         return result
@@ -1247,6 +1254,7 @@ def get_scope(frame: int = 2) -> Scope:
 # Provide dataclass compatiability post python 3.8.
 # Default values for the dataclass function post Python 3.8.
 _POST_38_DEFAULTS = dtargs(match_args=True, kw_only=False, slots=False, weakref_slot=False).kwds
+_DATACLASS_PARAMETERS = frozenset(inspect.signature(dataclass).parameters)
 
 
 def _process_datatree(
@@ -1254,7 +1262,7 @@ def _process_datatree(
     dataclass_func: Callable[[], type | tuple[Any, ...]],
     clz: type,
     init: bool,
-    repr: bool,
+    repr_: bool,
     eq: bool,
     order: bool,
     unsafe_hash: bool,
@@ -1303,25 +1311,35 @@ def _process_datatree(
 
     _apply_node_fields(anno_getter, clz)
 
-    # Create dict of only the post-Python 3.8 dataclass parameters that differ from defaults.
-    # This ensures compatibility with older Python versions while still supporting newer parameters
-    # when they're explicitly set to non-default values.
+    if slots:
+        # A class attribute cannot hold per-instance initialization state on a
+        # slotted class. Give the existing guard storage without exposing it in
+        # the initializer, repr, comparisons, or hash.
+        clz.__annotations__["__initialize_node_instances_done__"] = bool
+        clz.__initialize_node_instances_done__ = field(
+            default=False, init=False, repr=False, compare=False, hash=False
+        )
+
+    # Forward all supported options, including their default values. On an older
+    # interpreter omit only unsupported defaults; an explicitly requested newer
+    # feature must still reach dataclass so it raises its normal TypeError.
     values_post_38 = dtargs(
         match_args=match_args, kw_only=kw_only, slots=slots, weakref_slot=weakref_slot
     ).kwds
-    values_post_38_differ = dict(
-        ((k, v) for k, v in values_post_38.items() if v != _POST_38_DEFAULTS[k])
-    )
+    values_post_38_supported = {
+        k: v for k, v in values_post_38.items()
+        if k in _DATACLASS_PARAMETERS or v != _POST_38_DEFAULTS[k]
+    }
 
     return dataclass_func(
         clz,  # type: ignore
         init=init,
-        repr=repr,
+        repr=repr_,
         eq=eq,
         order=order,
         unsafe_hash=unsafe_hash,
         frozen=frozen,
-        **values_post_38_differ,
+        **values_post_38_supported,
     )
     
 def scoped_datatree(
@@ -1454,10 +1472,10 @@ else:
             order: If True, __lt__, __le__, __gt__, and __ge__ methods will be generated.
             unsafe_hash: If True, a __hash__ method will be generated.
             frozen: If True, the class is made immutable.
-            match_args: If True, the generated __init__ method will accept only the parameters
-                that are defined in the class.
+            match_args: If True, generate __match_args__ from non-keyword-only init fields.
             kw_only: If True, the generated __init__ method will accept only keyword arguments.
             slots: If True, the class will be a slots class.
+            weakref_slot: If True, add a weak-reference slot (Python 3.11+, requires slots).
             chain_post_init: If True, the __post_init__ method will chain the post init methods
                 of the base classes.
             provide_override_field: If True, the class will provide an override field that can be
